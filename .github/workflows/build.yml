@@ -11,13 +11,10 @@ permissions:
 
 jobs:
   build-arm64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -29,7 +26,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build patched rust-builder (linux/arm64)
+      - name: Build patched rust-builder (native linux/arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -41,7 +38,7 @@ jobs:
       - name: Create patched runtime image (linux/arm64) and extract binary
         run: |
           docker load -i /tmp/rust-builder.tar
-          ID=$(docker create --platform linux/arm64 $(docker images -q | head -n1))
+          ID=$(docker create $(docker images -q | head -n1))
           mkdir -p out
           docker cp "$ID:/app/target/release/gsm-sip-bridge" out/gsm-sip-bridge
           docker rm "$ID"
