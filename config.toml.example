@@ -1,0 +1,761 @@
+# ============================================================================
+# Core — required for the daemon to start
+# ============================================================================
+[logging]
+# tracing filter level: trace, debug, info (default), warn, or error. Applies
+# to the daemon and every subcommand. Overridden by the RUST_LOG env var if
+# set, or by -v/--verbose (always forces trace) on the CLI.
+level = "info"
+
+[sip]
+server = "pbx.example.com"
+port = 5060
+username = "gsm-bridge"
+password = "env:SIP_PASSWORD"
+transport = "udp"              # udp, tcp, or tls
+local_port = 5060
+display_name = "GSM Bridge"
+tls_verify = "strict"          # strict or skip
+# Only needed when phones/PBX reach this bridge over a routed network (e.g.
+# Tailscale) rather than the same LAN segment — see docs/configuration.md.
+# public_addr = "100.111.26.23"
+# Optional. Which codecs the bridge may use toward the PBX or phone on
+# VoWiFi/VoLTE calls, most preferred first. Circuit-switched (GSM) calls
+# ignore this setting.
+#
+# Leave unset to keep the existing order (G.722 first, then PCMU), with
+# AMR-WB, AMR-NB and Opus available at the lowest priority: a phone or PBX
+# that prefers them can still pick them.
+#
+# Accepted: G722, PCMU, PCMA, AMR-WB, AMR-NB, OPUS (case-insensitive).
+# PCMU is required: the bridge's internal link falls back to it.
+# Audio is still decoded and re-encoded by the bridge; this saves bandwidth
+# toward the phone, it does not pass carrier audio through untouched.
+# codecs = ["AMR-WB", "OPUS", "G722", "PCMU"]
+# How AMR is packed when this bridge makes the offer (inbound calls). true
+# (default) = octet-aligned, which most softphones require; false =
+# bandwidth-efficient, a few bytes smaller per packet. A phone that makes the
+# offer (outbound calls) is always followed. VoWiFi/VoLTE only.
+# amr_octet_align = true
+# Optional. Extra final statuses from the PBX or phone (each 400-699) that
+# mean "the person rejected the call", so the mobile carrier is told 486 Busy
+# Here and does not ring the call again. Added to the built-in 486, 600 and
+# 603; it cannot remove them. A response carrying "Reason: Q.850;cause=21"
+# (or cause=17) already counts as a reject whatever its status, so this is
+# only for a PBX that rejects with a bare status, e.g. FreePBX answering 403.
+# 403 is not built in: it can also mean this bridge is not authorised on the
+# PBX. VoWiFi/VoLTE only.
+# reject_statuses = [403]
+
+[bridge]
+sip_destination = ""           # empty = DID passthrough, or fixed extension e.g. "100";
+                               # a line's own did (see [[vowifi.line]]) wins over both
+sip_dial_timeout_sec = 30      # range: 5-120
+
+# ============================================================================
+# Optional features
+# ============================================================================
+[sms]
+# false switches SMS off: received SMS are not monitored or forwarded, and
+# nothing can be sent (the web UI hides its send box, POST
+# /api/lines/{id}/sms answers 403, and IMS agents refuse send requests).
+enabled = true
+discord_webhook_url = "env:DISCORD_WEBHOOK_URL"
+db_path = "/data/store.db"
+# Undelivered Discord notifications are retried (specs/121-sms-alert-retry):
+# after the next text, and every retry_interval_sec. Set retry_enabled = false
+# to restore the old record-only behaviour.
+retry_enabled = true
+retry_interval_sec = 3600       # range: 60-86400
+retry_max_age_sec = 604800      # range: 3600-2592000; older texts are abandoned
+# How many SMS each VoWiFi/VoLTE line holds at once while sending them, queued
+# or being sent; one more is refused, not queued.
+outbox_capacity = 32            # range: 1-1024
+# Ask the service centre for a delivery report on every part of an SMS sent
+# from the web UI (off by default); the SMS Outbox then shows In delivery, and
+# at the end Delivered, Partially delivered n/N, Undelivered or Unknown (no
+# final report before each part's status_report_timeout_sec ran out; an
+# interim report restarts its part's wait). The end result is posted to
+# discord_webhook_url. Set true to ask.
+# Not [vowifi]/[volte] sms_delivery_report, which acknowledges received SMS.
+request_status_reports = false
+status_report_timeout_sec = 604800   # range: 3600-2592000
+
+# Discord alerts for critical operational events (specs/022-discord-critical-
+# alerts). SMS forwarding above continues to work unchanged even if this
+# whole section is omitted — [alerts.sms] is seeded from [sms] above when
+# absent. The four new categories below default to *disabled*; opt in
+# per-category. Every category alerts only once its own built-in recovery is
+# exhausted, then sends a single "recovered" notice when it clears — never a
+# repeating stream while a condition stays unhealthy.
+[alerts]
+# Shared default webhook for any category below with no override of its own.
+discord_webhook_url = "env:DISCORD_WEBHOOK_URL"
+# Optional name identifying this deployment; shown in every alert footer
+# (SMS and critical events) as "gsm-sip-bridge · <instance_name>". Useful when
+# several bridges post to one channel. When unset, the host's system hostname
+# is used — set this explicitly under Docker, where the hostname is otherwise a
+# random container id.
+# instance_name = "bridge-01"
+# How many days the web UI's events timeline keeps rows (specs/122). Minimum 1.
+# event_retention_days = 30
+
+[alerts.sms]
+enabled = true                  # default true; matches [sms].enabled above
+# discord_webhook_url = "env:DISCORD_ALERTS_SMS_WEBHOOK_URL"   # optional override
+
+[alerts.module_lifecycle]
+# SIM absent/unreadable, discovery/init failure, or an AT command worker
+# unresponsive for at_worker_unresponsive_sec.
+enabled = false
+at_worker_unresponsive_sec = 60   # range: 5-600
+
+[alerts.registration_loss]
+# A VoLTE/VoWiFi line's SIP registration lost continuously for unhealthy_sec.
+enabled = false
+unhealthy_sec = 300               # range: 30-3600
+
+[alerts.tunnel_failure]
+# A VoWiFi line's ePDG/IPsec tunnel non-established, or its IPsec CHILD_SA missing,
+# continuously for unhealthy_sec. One alert per outage. It also fires when the
+# line's tunnel is rebuilt 3 or more times within unhealthy_sec (a flapping
+# tunnel), and the alert text names the last IKE_SA loss cause (carrier DELETE,
+# dead-peer timeout or unknown).
+enabled = false
+unhealthy_sec = 300               # range: 30-3600
+
+[alerts.missed_call]
+# An inbound call that rang out unanswered (never bridged).
+enabled = false
+
+[alerts.line_discovery_failed]
+# An explicitly configured VoWiFi line (modem_port/modem_serial) never
+# resolved even after retrying discovery for it.
+enabled = false
+
+[alerts.gm_connection_lost]
+# A registered line's Gm signaling connection down and unrecoverable
+# continuously for unhealthy_sec, despite automatic reconnects and a
+# re-registration. Defaults ENABLED (an incident, not an opt-in); set
+# enabled = false to silence it.
+enabled = true
+unhealthy_sec = 300               # range: 30-3600
+
+[alerts.pcscf_pool_exhausted]
+# A VoWiFi line keeps rebuilding its tunnel because its IMS agent has given
+# up on every P-CSCF, and has not registered again within unhealthy_sec of
+# the first such rebuild (typically a single-P-CSCF carrier handing out the
+# same dead address). Defaults ENABLED; set enabled = false to silence it.
+enabled = true
+unhealthy_sec = 300               # range: 30-3600
+
+[scheduled_restart]
+# Preventive nightly card-restart cycle. The daemon walks every known slot in
+# ascending order and restarts each modem with a randomized gap between
+# cards. Cards on an active call are deferred to the end of the
+# cycle. A manual `card restart` issued during a cycle takes precedence (and
+# always does a full reset, regardless of restart_mode below); see
+# specs/010-scheduled-card-restart/quickstart.md for full details.
+enabled = true
+# Standard 5-field cron expression in system local time. Default: 1 AM daily.
+# Examples: "0 3 * * 0" = 3 AM Sunday;  "30 2 * * 1-5" = 02:30 Mon-Fri.
+# Invalid expressions disable the scheduler without aborting the daemon.
+cron = "0 1 * * *"
+# Symmetric jitter applied to the cron-tick start time, in seconds.
+# Range 0..=86400. 0 disables jitter. Default 600 (±10 minutes).
+start_jitter_seconds = 600
+# Base wait between consecutive per-card restarts, in seconds. Range 0..=3600.
+inter_card_gap_seconds = 30
+# Symmetric jitter applied to the inter-card gap, in seconds.
+# Must be <= inter_card_gap_seconds. Range 0..=3600.
+inter_card_gap_jitter_seconds = 15
+# "full" (default) sends AT+CFUN=1,1 -- a complete module reset that can move
+# the card's ttyUSB path. "radio" sends AT+CFUN=0 -> AT+CFUN=1 instead -- a
+# soft cycle that drops and re-acquires network registration without
+# power-cycling the module or re-enumerating USB. Any other value disables
+# the scheduler for this run.
+restart_mode = "full"
+
+# ============================================================================
+# Audio tuning
+# ============================================================================
+[audio]
+# Audio tuning for circuit-switched calls and VoWiFi/VoLTE IMS calls.
+# The RTP reorder setting below applies only to carrier AMR transcoding.
+#
+# Latency profile for the PJSIP jitter buffer and audio ring buffer.
+# "lan" — SIP server on the same machine or local network (default, lowest latency).
+# "wan" — Internet SIP trunk; adds headroom for packet jitter and higher RTT.
+profile = "lan"
+# Enable PJMEDIA voice activity detection and noise suppression on the
+# capture path. Set to false only for diagnostics.
+vad = true
+# ALSA/media sound-device ring-buffer depth in milliseconds.
+# snd_rec_latency_ms sizes the capture buffer (GSM/carrier → SIP);
+# snd_play_latency_ms sizes the playback buffer (SIP → GSM/carrier). Larger
+# values absorb scheduling jitter and prevent XRUNs — heard as choppy/robotic
+# audio — at the cost of added one-way latency.
+# Range 20-2000. Defaults 150 (PJSUA stock is 100/140). Raise these first if
+# the logs report "alsa_capture_overrun" / "alsa_playback_underrun" events.
+snd_rec_latency_ms = 150
+snd_play_latency_ms = 150
+# Agent A: maximum milliseconds to wait for the next carrier AMR RTP packet
+# before transcoding. Later packets are buffered and released in sequence order
+# when the gap closes or this deadline expires. 0 disables waiting. Applies to
+# carrier -> SIP/PBX only, for VoWiFi and VoLTE, including early media. The
+# carrier RTP sequence and media timing are carried through transcoding;
+# timestamps are scaled when the output codec uses a different clock rate.
+# rtp_reorder_wait_ms = 40
+
+[modem_audio]
+# EC20 USB sound-device tuning. Circuit-switched calls ONLY — has no effect
+# on VoWiFi/VoLTE, which never touch this modem's ALSA device.
+#
+# EC20 downlink digital gain applied via AT+QRXGAIN at module init.
+# Controls how loud SIP audio sounds on the GSM caller's end (SIP→GSM direction).
+# Leave unset to use the modem's firmware default (recommended).
+# Range 0-65535; default varies by audio mode (per Quectel EC20 AT manual).
+# Lower this if the GSM caller reports SIP audio is too loud.
+# rx_gain = 35000
+# EC20 echo-canceller mode word sent via AT+QEEC=2,<val> at module init.
+# Controls which EC subsystems (AEC, DENS noise suppressor, NLPP) are active.
+# Leave unset to keep the modem's firmware default (12543 = all subsystems on).
+# Set to 0 to disable all EC — recommended for USB audio bridges where there is
+# no acoustic echo path and the EC only introduces noise artefacts on the uplink.
+# Range 0-65535.
+eec_mode = 0
+# PJSUA conference-bridge software gain on the GSM→SIP capture path.
+# Applied via pjsua_conf_adjust_tx_level on every call start.
+# 1.0 = unity (no change), 0.7 ~= -3 dB, 0.5 ~= -6 dB, 2.0 = +6 dB.
+# Attenuates the GSM caller's voice as heard by SIP. Use this to reduce
+# noise or loudness on the SIP side.
+tx_level = 1.0
+# Real-time (SCHED_FIFO) priority for PJMEDIA's sound-device ("media") thread,
+# applied once a call's audio device opens. 0 = leave at normal SCHED_OTHER
+# (default). 1-99 = enable real-time scheduling so the ALSA capture buffer is
+# serviced ahead of best-effort work, preventing XRUNs / choppy audio. 20 is
+# a good starting point. Requires CAP_SYS_NICE (privileged container);
+# best-effort — if not permitted it logs a warning and the call still runs.
+# On kernels with CONFIG_RT_GROUP_SCHED you also need a non-zero
+# cpu_rt_runtime for the container.
+rt_audio_prio = 20
+
+# ============================================================================
+# Observability / operations
+# ============================================================================
+[metrics]
+port = 9091
+# How often each VoWiFi agent (vowifi-ims-agent, vowifi-sip-agent) re-reports
+# its call/SMS/health state to this process over the control socket. Also
+# sets the staleness threshold (3x this) after which an agent that has
+# stopped reporting is marked down (gsm_sip_bridge_agent_up) and the gauges
+# it owns are zeroed. Ignored entirely when [vowifi].enabled is false.
+agent_report_interval_seconds = 10
+# How often modem signal quality (RSSI, and RSRP/RSRQ/SINR on LTE) is read
+# for the web UI and the gsm_sip_bridge_signal_* gauges (specs/122-management-
+# webui). 0 disables polling; 1-19 is raised to 20 (one modem SMS sweep).
+# signal_poll_interval_seconds = 60
+
+# ============================================================================
+# Management web UI (specs/122-management-webui)
+# ============================================================================
+# A read-only, password-protected status page: line health, calls, SMS, events
+# and the loaded config. Plain HTTP on its own port; put a reverse proxy in
+# front of it for TLS. Off unless enabled.
+# [webui]
+# enabled = true
+# listen_addr = "0.0.0.0"
+# port = 8080
+# # Required when enabled. Keep the secret out of this file:
+# password = "env:WEBUI_PASSWORD"
+# # Optional link shown in the UI for history and graphs.
+# # grafana_url = "https://grafana.example/d/abc"
+
+[cs]
+# Master switch for the circuit-switched call path (specs/026-disable-
+# circuit-switched). Set false on a deployment where every call is carried
+# over VoWiFi or VoLTE, to stop the circuit-switched daemon probing modems
+# in the background for a path that will never carry a call. [modules]
+# below tunes it when on and is otherwise simply inert.
+enabled = true
+
+[modules]
+retry_interval_sec = 30        # range: 5-600
+max_concurrent = 8             # range: 1-8
+
+# [resilience] and [control] are advanced, rarely-touched sections with sane
+# defaults — they're not shown here to keep this file focused. See
+# docs/configuration.md if you need to tune modem-recovery backoff or the
+# control-socket path.
+
+# ============================================================================
+# VoWiFi inbound bridge — specs/011-vowifi-sip-bridge, 012-strongswan-epdg,
+# 013-multi-card-vowifi
+# ============================================================================
+[vowifi]
+# Only read by the `vowifi-*-agent`/`discover` subcommands (started
+# automatically by docker/entrypoint.sh when enabled here); ignored by the
+# normal daemon path. The SIP/PBX destination for a bridged VoWiFi call
+# reuses [bridge].sip_destination above rather than a separate setting.
+enabled = false
+# Use TCP (not UDP) for SIP signaling to the P-CSCF, and advertise sec-agree /
+# negotiate Gm IPsec. Both true is the combination that reached 200 OK on
+# Airtel; some networks (e.g. Vi) reject a plain UDP/no-sec-agree REGISTER.
+use_tcp = true
+sec_agree = true
+# What goes in the REGISTER request line: "home-domain" (the default -- the
+# ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org realm that TS 24.229 5.1.1.2 mandates,
+# and what every real handset sends) or "pcscf" (the literal P-CSCF address,
+# the historical default).
+#   Jio    -> requires "home-domain". Its P-CSCF finds its own address in the
+#             request line, routes the REGISTER back to itself and trips loop
+#             detection: 483 Too Many Hops from one instance, a blanket 403
+#             Forbidden from another, both before any challenge and both
+#             easily misread as "this SIM is not provisioned for VoWiFi".
+#             Measured across four P-CSCFs and two SIMs.
+#   Vi     -> verified on "home-domain" too.
+#   Airtel -> recorded as answering 406 User Unknown to the realm form. That
+#             predates the default change and was never reproduced; if an
+#             Airtel deployment regresses, set "pcscf" and capture it.
+register_request_uri = "home-domain"
+# Pin the Gm IPsec algorithms rather than following the P-CSCF's own q= order.
+# Leave empty (the default) to follow it. Set these only when a network
+# advertises a preference it does not actually use — the symptom is a
+# registration that authenticates fine (AKA succeeds, SAs install) and then
+# times out connecting to the protected port, with XfrmInStateProtoError
+# climbing in /proc/net/xfrm_stat because the P-CSCF's ESP replies arrive but
+# fail integrity under the algorithm we picked.
+#   gm_auth_alg   = "hmac-sha-1-96" | "hmac-md5-96"
+#   gm_cipher_alg = "aes-cbc" | "null"
+gm_auth_alg = ""
+gm_cipher_alg = ""
+# Answer network-initiated requests (INVITE, BYE, NOTIFY, MESSAGE) over the Gm
+# CLIENT leg -- port_uc -> port_ps, the connection we registered over -- rather
+# than the socket the request arrived on, which is what RFC 3261 18.2.2 asks
+# for and what every other carrier here reads.
+#   Jio    -> needs this. It ignores responses sent from port_us: verified on
+#             the wire to both of its protected ports, correct SPI, monotonic
+#             ESP sequence, well-formed SIP, while it validated our ESP on the
+#             client SA continuously. With responses on the arrival socket it
+#             just retransmits its INVITE every 2s -- not even our 100 Trying
+#             lands -- and no inbound call ever reaches a dialog.
+#   Airtel, Vi -> leave it off; both answer correctly on the arrival socket.
+respond_on_client = false
+# Acknowledge an SMS delivered over IMS at the 3GPP layer as well as the SIP
+# one: TS 24.341 5.3.2.4's delivery report, an RP-ACK we send back to the
+# IP-SM-GW in a MESSAGE request of our own. 5.3.2.3 asks for both answers --
+# the 200 OK says the request arrived, the report says the text was taken --
+# and every real handset sends both. [volte] below has its own settable copy
+# of this switch, which inherits this value when not itself set -- so a
+# config already relying on this switch governing VoLTE keeps doing so.
+#   Jio -> REQUIRED. Measured by A/B on a live line: with this off, a
+#          submitted SMS is never delivered -- the message centre sends only
+#          Type 0 reachability probes and holds the text, and [cs].enabled
+#          does not rescue it. Turning it on released a message stranded 12
+#          minutes earlier within 40s. Both stranded messages did eventually
+#          arrive once acknowledgement resumed (the second ~42 min after it
+#          was sent), so the failure mode is indefinite delay rather than
+#          immediate loss -- but how long the centre holds them before
+#          giving up was not measured.
+#   Vi  -> delivers real SMS having never received a report, so this is not a
+#          precondition everywhere.
+# Turn it off only to isolate a carrier that dislikes the report -- and please
+# capture the exchange, because no such carrier is known.
+sms_delivery_report = true
+# Whether an inbound Privacy: id/user withholds the caller's CNAP name from
+# the PBX/SIP-server leg (RFC 3325 Sec9.1). The caller's number is unaffected
+# either way. [volte] below has its own settable copy of this switch, which
+# inherits this value when not itself set. Turn off only for a deployment
+# where the onward leg is already fully trusted and showing the real name
+# always is preferred.
+respect_caller_privacy = true
+# How long (seconds) a reg-event NOTIFY reporting this line's registration
+# "rejected" holds it off before one more attempt (TS 24.229 Sec5.1.1.7).
+# The network's own retry-after wins when longer. Never counts against the
+# renewal-failure budget, so a network that keeps rejecting the line does not
+# restart the agent. 60..=86400; overridable per [[vowifi.line]]. [volte]
+# inherits this value when its own key is unset.
+# reg_rejected_cooldown_sec = 1800
+# How long (seconds) an SMS part this line sends waits for the service
+# centre's RP-ACK once the network has accepted its MESSAGE (2xx), before the
+# part is sent again. Longer than TR1M (45 s) on purpose: the service centre
+# already has the part, and a copy resent after it delivered the first
+# reaches the recipient twice (TP-RD only stops a duplicate it still holds).
+# 30..=3600. [volte] inherits this value when its own key is unset.
+# sms_rp_ack_timeout_sec = 180
+# Call waiting (specs/166): while a line has one answered call, a second call
+# from the carrier rings the phone/PBX as a separate, waiting call (its 180
+# carries Alert-Info: <urn:alert:service:call-waiting>), and a dial-out may
+# use the line's second slot when no line is idle. At most two calls per
+# line; a third gets 486 Busy Here. Off by default (one call per line).
+# The phone/PBX does its own hold, swap and three-way mix. Overridable per
+# [[vowifi.line]]; [volte] inherits this value when its own key is unset.
+call_waiting = false
+# Pass a hold from the phone/PBX on to the carrier as a hold re-INVITE in
+# the same direction (sendonly keeps the PBX's hold music flowing to the far
+# party, inactive stops both), and resume it with the phone. Applies to every
+# IMS call, call waiting on or off. Turn off for a carrier that mishandles
+# it; a phone hold then stays local, as before. Overridable per
+# [[vowifi.line]]; [volte] inherits it when unset.
+propagate_hold = true
+# Optional originating (INVITE) headers, by name. Empty (the default) is the
+# minimal header set every carrier in production here places calls on --
+# except P-Access-Network-Info, which is unconditionally "IEEE-802.11"
+# (live-verified 2026-09-15 on Jio, where it fixes the outbound (MO)
+# 480/MSML intercept, and on Vodafone, where it's a no-op vs. the previous
+# pinned "3GPP-WLAN" -- see docs/plans/jio-vowifi-outbound-480.md). Each
+# entry below opts one more group in:
+#   "icsi"                -> Accept-Contact + P-Preferred-Service + a Contact
+#                            feature tag naming the MMTel voice ICSI
+#                            (TS 24.173 5.2). For a network whose S-CSCF keys
+#                            its initial filter criteria on the service id.
+#   "preferred-identity"  -> P-Preferred-Identity, same identity as From.
+#   "supported"           -> Supported: 100rel, timer. NOT free: it invites the
+#                            network to Require them, and session-timer refresh
+#                            (RFC 4028) is not implemented.
+#   "allow"               -> the full MTSI method list instead of the minimum.
+# These exist to test a carrier that intercepts a minimal INVITE without a
+# rebuild -- see docs/plans/jio-vowifi-outbound-480.md. Leave empty unless a
+# capture says the carrier wants one.
+originating_headers = []
+# BASE path Agent A reads its tunnel-assigned P-CSCF address from, written by
+# the supervisor once that line's tunnel is up. The line index is appended,
+# giving /tmp/pcscf-0, /tmp/pcscf-1, ... — each line's carrier assigns its own
+# P-CSCF, so a single shared file would have concurrently establishing lines
+# overwriting each other's address.
+pcscf_source_path = "/tmp/pcscf"
+# Agent A<->B control channel TCP port — shared across every line; lines are
+# told apart by their (internally derived) veth address, not this port.
+control_port = 7050
+# Carry the carrier's wideband (16 kHz) audio all the way to the PBX instead of
+# narrowing it to 8 kHz at the first hop: Agent A prefers the carrier's AMR-WB
+# over its PCMU, hands it to Agent B as L16/16000 over the veth link, and Agent
+# B offers G.722 to the PBX from a 16 kHz conference bridge. Narrowband calls
+# are unaffected — a carrier offering only PCMU or AMR-NB is bridged exactly as
+# before, over a PCMU veth link. Set false to keep every leg at 8 kHz (e.g. if
+# the PBX mishandles a G.722 offer).
+wideband = true
+# APN used by the swu engine's dialer. Shared across every line.
+apn = "ims"
+# Idle-tunnel keepalive: a TCP connect to the P-CSCF's SIP port every
+# keepalive_interval_sec, result discarded. Off by default since #120: the
+# extra traffic keeps strongSwan's DPD and NAT-T keepalives from running.
+# Turn on only if the carrier drops an idle bearer (e.g. #106).
+# idle_keepalive = false
+# Recover a line whose modem has lost its SIM (the agent keeps exiting with
+# "AT command timeout ... did not answer its sync", or with "AT+CIMI failed")
+# by cycling the modem's
+# radio: AT+CFUN=0 then 1. Off by default; per deployment, and a
+# [[vowifi.line]] can override it either way. Takes effect when the container
+# is recreated. The always-on AT+CSIM / stall recovery is separate.
+# sim_drop_recovery = false
+# sim_drop_fail_threshold = 3      # consecutive qualifying agent exits (1..=20)
+# sim_drop_radio_off_sec = 4       # AT+CFUN=0 hold (1..=30)
+# sim_drop_ready_timeout_sec = 60  # wait for SIM ready + network attach (10..=300)
+# sim_drop_max_attempts = 3        # per window (1..=10)
+# sim_drop_window_sec = 3600       # (60..=86400)
+# sim_drop_backoff_sec = 60        # first gap, doubles per failed attempt (5..=3600)
+# sim_drop_idle_wait_sec = 120     # wait for a call to end before skipping (0..=1800)
+# Whether the line supervisor probes each line's P-CSCF (a TCP connect to its
+# unprotected SIP port every tick) and rebuilds the tunnel after ~90s of
+# failures. Off by default (#120): no handset does this, and route repair, the
+# exhausted-pool rebuild and DPD cover what it caught. Turn on for the faster
+# detection of a dead single P-CSCF, or the previous behaviour. Applies when
+# the container is recreated.
+# supervisor_pcscf_probe = false
+# Forward AMR audio between the carrier and an AMR-capable client without
+# decoding it (inbound VoWiFi/VoLTE calls only, off by default, #111). Used only
+# when both legs settled on AMR-WB (or both AMR-NB) with compatible parameters;
+# every other call is transcoded as before. The client or SIP server must pass
+# AMR through (the built-in [sip_server] does; stock Asterisk does not). Applies
+# when the container is recreated.
+# amr_passthrough = false
+# keepalive_interval_sec = 30
+# strongswan engine only: seconds with nothing received from the ePDG before
+# charon sends a dead-peer-detection request. 0 turns it off. Default 120, the
+# Android IWLAN default (was a fixed 30s; #120). Only takes effect with
+# supervisor_pcscf_probe off (the default). Applies when the container is recreated.
+# dpd_delay_sec = 120
+# strongswan engine only: while the path from this host to a line's ePDG is
+# down (no route to it, or it has stopped answering), hold back the recoveries
+# that are only inferred from the ePDG being unreachable, so an uplink outage
+# does not churn the tunnel, restart the agent or raise a false "rebuilt
+# repeatedly" alert. A dead charon, a vanished tunnel interface and a missing
+# namespace route are never held, and a hold ends by itself after 15 minutes.
+# false restores the pre-guard behaviour. Default true. Applies when the
+# container is recreated.
+# underlay_guard = true
+# strongswan engine only: when the ePDG restarts its own IKE message IDs on a
+# live IKE_SA (charon logs "received message ID 0, expected N, ignored"), ask
+# charon for an IKE rekey of it at once, before the ePDG deletes the SA and the
+# line is down for some 4 minutes. A completed rekey keeps the tunnel and the
+# registration; otherwise the ordinary recovery follows. Default false.
+# Applies when the container is recreated.
+# epdg_msgid_reset_rekey = false
+# ePDG tunnel engine: "strongswan" (proper IKE rekeying/re-auth/DPD/MOBIKE,
+# netns survives reconnects — the default) or "swu" (the original SWu-IKEv2
+# Python dialer, kept as an explicit fallback until strongswan is proven
+# against every carrier — see specs/012-strongswan-epdg/tasks.md).
+tunnel_engine = "strongswan"
+# strongswan engine only: which inner address families each line's ePDG
+# tunnel requests (charon's `vips`) and carries (`remote_ts`). Overridable
+# per [[vowifi.line]]; takes effect when the container is recreated.
+#   "dual" (default) - request both an IPv4 and an IPv6 inner address, as
+#                      every release before this setting did.
+#   "ipv4"           - request and carry IPv4 only.
+#   "ipv6"           - request and carry IPv6 only. Risky: on a carrier that
+#                      assigns only IPv4 the tunnel gets no address and no
+#                      P-CSCF, and the line never registers.
+# Set "ipv4" on a line whose ePDG assigns only an IPv4 inner address and then
+# rejects every hourly CHILD_SA rekey that still proposes ::/0 (#107, #126).
+# The symptom: the charon log shows `CREATE_CHILD_SA response ... N(INVAL_SEL)`,
+# and about once an hour the supervisor logs `rekey overdue (... last rejection
+# N(INVAL_SEL))` and rebuilds the tunnel before the old CHILD_SA expires
+# (recovery ChildSaRekeyStuck), a few seconds without service each time. A
+# "dual" line logs
+# a hint pointing here the first time a rekey is rejected that way in a tunnel
+# session. Go back to "dual" if the carrier starts assigning an IPv6 inner
+# address. P-CSCFs of an excluded family are ignored. The swu engine always
+# negotiates both families and refuses any value other than "dual".
+# tunnel_address_family = "dual"
+# strongswan engine only: pcscd's vpcd virtual smart-card reader, bridged to
+# each line's SIM by vowifi-usim-bridge. One shared reader serves every line,
+# at vpcd_port + line-index — keep the base below the kernel's ephemeral port
+# range (net.ipv4.ip_local_port_range, 32768-60999 by default): under
+# `network_mode: host` an unrelated outbound connection can otherwise grab
+# this port first, and pcscd's reader then fails to start.
+vpcd_host = "127.0.0.1"
+vpcd_port = 15963
+# strongswan engine only: who runs pcscd. "managed" = the bridge starts its own
+# (needed in the Docker image); "external" = use the host's pcscd (e.g.
+# systemd's pcscd.socket), which loads the vpcd reader for modem-backed lines
+# from /etc/reader.conf.d/vpcd (pcscd reads it only at start: a host pcscd
+# already running when the bridge first writes it needs one
+# `systemctl restart pcscd.service`); "auto" = "external" when something already
+# answers on /run/pcscd/pcscd.comm, otherwise "managed". Two pcscd instances
+# cannot share one host.
+# pcscd = "auto"
+# Upper bound on auto-discovered VoWiFi lines (1-64). Modems past this count
+# are reported and skipped.
+max_lines = 8
+# --- Escape hatches (leave unset unless you have a specific reason) --------
+# Override the derived 3GPP ePDG FQDN across every line.
+# epdg_fqdn = "epdg.epc.mnc094.mcc404.pub.3gppnetwork.org"
+# Skip DNS resolution and dial this ePDG IP directly, across every line.
+# epdg_ip = "1.2.3.4"
+# Force this as every tunnel's local source address. Leave unset to let the
+# kernel/charon pick one via routing to the ePDG.
+# src_addr = "192.0.2.10"
+
+# --- Per-line configuration --------------------------------------------
+# Omit entirely for full auto-discovery: every SIM-ready modem becomes its
+# own VoWiFi line, with its network identity (mcc/mnc/IMSI) auto-derived
+# from the SIM. Add one [[vowifi.line]] block per line you want to pin to a
+# specific modem or override its network identity. Every field except the
+# matcher is optional.
+#
+# [[vowifi.line]]
+# modem_serial = "abc123def456"   # or: modem_port = "/dev/ttyUSB6"
+# mcc = "404"                      # this line's home network MCC
+# mnc = "094"                      # this line's home network MNC (zero-padded to 3 digits)
+# imsi_override = "404940123456789" # override the IMSI from the SIM for this line
+# imei_override = "864650053414154" # override the IMEI from the modem for this line
+# msisdn = "+919000000001"         # alerts; web UI override requires modem_serial or PC/SC
+# did = "+919000000001"            # DID sent to the PBX on inbound calls; a dial-out
+#                                  # with this caller ID goes out on this line
+# sim_drop_recovery = true        # this line only; see [vowifi]
+# reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
+# call_waiting = true              # this line only; see [vowifi]
+# propagate_hold = false           # this line only; see [vowifi]
+# tunnel_address_family = "ipv4"   # this line only; see [vowifi]
+#
+# Setting both imsi_override and imei_override (alongside mcc/mnc above)
+# pins this line's network identity completely, so vowifi-ims-agent never
+# has to issue AT+CIMI/AT+CGSN to the modem during registration — only
+# safe, and only useful, once you know the SIM's IMSI and the modem's IMEI
+# won't change. This matters beyond convenience: without both overrides,
+# every vowifi-ims-agent restart (e.g. on a P-CSCF change) re-reads the SIM
+# and IMEI from the modem, and if that AT channel is ever contended or
+# wedged, registration fails and retries in a tight loop that a modem
+# power cycle (AT+CFUN=1,1), not a container restart, is what clears.
+#
+# [[vowifi.line]]
+# modem_serial = "xyz789abc123"
+# mcc = "404"
+# mnc = "094"
+#
+# A card-reader-backed line (specs/023-omnikey-pcsc-vowifi): the SIM lives in
+# a physical PC/SC reader (e.g. OmniKey AG 3x21) instead of a modem. Requires
+# tunnel_engine = "strongswan" (the default) — its eap-sim-pcsc plugin
+# auto-detects any connected PC/SC reader with no plugin-side config; the swu
+# engine has no PC/SC support and supervise refuses to start if a
+# pcsc_reader line is configured under it.
+#
+# imsi_override is the only mandatory field. It is NOT there because the IMSI
+# can't be read — it can, straight off the card — but because it names which
+# reader's card this line owns: with two readers attached, the IMSI is what
+# binds each line to its own SIM, and that has to be known before any card
+# session is opened. Read it once via pySim-read.py or opensc-tool.
+#
+# mcc/mnc are optional, exactly as on a modem line: both derive from the
+# card's own files (EF_IMSI for the digits, EF_AD for whether the MNC is 2 or
+# 3 digits). Leaving them unset is preferred — a hand-written pair that gets
+# the MNC length wrong silently builds the wrong ePDG FQDN and IMS realm.
+# Pin them only if this card's EF_AD omits the MNC-length byte (some legacy
+# SIMs), which fails loudly at startup and says so.
+#
+# IMS-AKA registration (not just the ePDG tunnel) also needs an IMEI for the
+# Contact header's +sip.instance. That one genuinely isn't on the card — it's
+# a device identity — so with no modem to read via AT+CGSN, a stable,
+# Luhn-valid IMEI is auto-generated from the IMSI unless imei_override is set
+# explicitly below. See docs/omnikey-pcsc-vowifi.md.
+#
+# [[vowifi.line]]
+# pcsc_reader = true
+# imsi_override = "404940123456789"
+# imei_override = "490154203237518"  # optional — auto-generated if unset
+# mcc = "404"                        # optional — derived from EF_IMSI/EF_AD
+# mnc = "094"                        # optional — derived from EF_IMSI/EF_AD
+
+# ============================================================================
+# VoLTE inbound bridge — specs/015-volte-host-ims, 016-volte-calls,
+# 017-volte-inbound-bridge, 018-volte-multi-modem
+# ============================================================================
+# The bridge runs its OWN IMS registration over an LTE IMS PDN, instead of
+# delegating to the modem's internal IMS stack.
+#
+# WARNING: do not enable this alongside [vowifi] on the same SIM. Both
+# register the same IMPU with the same IMEI-derived +sip.instance, so the
+# network treats one as a re-registration of the other and tears the first
+# binding down. The supervisor refuses to start with both enabled.
+[volte]
+# Off by default; the volte-* subcommands work without it as diagnostics.
+#
+# Turning it on answers incoming calls over LTE and bridges them to the PBX
+# ([sip]) or the SIP server ([sip_server]); every line runs in its own network
+# namespace. Every bridged card becomes EXCLUSIVE to this service: the
+# circuit-switched daemon stands down for the whole container, so a card has
+# no fallback and takes no calls at all whenever this path is down. Watch
+# gsm_sip_bridge_active_calls{transport="volte"} and the volte_* registration
+# gauges accordingly.
+enabled = false
+# Upper bound on auto-discovered LTE lines (1-64). A single PBX registration
+# serves every line, exactly as the VoWiFi path does.
+max_lines = 8
+# Which VoWiFi line's captured P-CSCF to borrow over LTE (this carrier
+# publishes none over LTE itself). Names ONE specific line: the VoWiFi side
+# writes <base>-<index>, and each line's address comes from its own carrier,
+# so there is no single "the" address to pick up. Change the suffix to borrow
+# a different line's.
+pcscf_source_path = "/tmp/pcscf-0"
+# Same meaning as [vowifi]'s field of the same name above. Settable
+# independently, but when commented out/absent this INHERITS [vowifi]'s
+# value instead of defaulting to true on its own -- so a config that already
+# relies on [vowifi].sms_delivery_report governing VoLTE keeps doing so.
+# Shown here set explicitly (matching [vowifi]'s own default) only for
+# documentation; a VoLTE-only deployment with no [vowifi] section gets true.
+sms_delivery_report = true
+# Same meaning as [vowifi]'s field of the same name above, and the same
+# inherits-when-absent behaviour as sms_delivery_report just above.
+respect_caller_privacy = true
+# Same meaning as [vowifi]'s field of the same name above; inherits its value
+# when unset. Overridable per [[volte.line]].
+# reg_rejected_cooldown_sec = 1800
+# Same meaning as [vowifi]'s field of the same name above; inherits its value
+# when unset.
+# sms_rp_ack_timeout_sec = 180
+# Same meaning as [vowifi]'s fields of the same names above; each inherits its
+# value when unset. Overridable per [[volte.line]].
+# call_waiting = false
+# propagate_hold = true
+
+# --- Per-line configuration --------------------------------------------
+# Omit entirely for full auto-discovery: every SIM-ready modem becomes its
+# own line, with sane defaults (cid 3, apn "ims", P-CSCF auto-discovered).
+# Add one [[volte.line]] block per line to pin a specific modem and/or
+# override its PDN/P-CSCF settings.
+#
+# [[volte.line]]
+# modem_serial = "abc123"        # or: modem_port = "/dev/ttyUSB2"
+# cid = 4                        # this line's PDP context id (default 3)
+# apn = "ims"                    # (default "ims")
+# pcscf = "2400:5200:a100:819::6" # (default "" = auto-discover)
+# iface = "wwan1"                # this modem's data interface (default "" = auto-detect)
+# msisdn = "919000000001"        # P-Preferred-Identity; web UI override requires modem_serial
+# did = "+919000000002"          # DID sent to the PBX on inbound calls; a dial-out
+#                                # with this caller ID goes out on this line
+# reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
+# call_waiting = true            # this line only; see [volte]
+# propagate_hold = false         # this line only; see [volte]
+
+# Per-line network isolation (specs/020-volte-line-netns): each
+# auto-discovered line's LTE interface and carrier-facing traffic run
+# inside their own network namespace/veth pair, so a line's traffic can
+# never leave on another line's interface — the same isolation VoWiFi has.
+# Like [vowifi]'s equivalent fields, this is pure internal infrastructure,
+# always derived per line (on a base distinct from [vowifi]'s own, so the
+# two subsystems' namespaces can never collide) — there is no config knob
+# for it at all.
+
+# [[volte.line]]
+# pcscf = "2400:5200:a100:819::6" # for vodafone india
+
+# [[volte.line]]
+# pcscf = "2401:4900:c4:40da::6" # airtel india
+# ---------------------------------------------------------------------------
+# SIP server mode (specs/024-sip-server-mode) — the bridge IS the SIP server
+# ---------------------------------------------------------------------------
+# For small deployments with no PBX. IP phones REGISTER directly to the bridge
+# and inbound mobile calls ring a registered phone, instead of the bridge
+# registering to an external telephone system.
+#
+# What turning this on costs you:
+#   - [sip].server, [sip].username and [sip].password describe a PBX that does
+#     not exist in this mode, so they become ERRORS rather than requirements.
+#     So does [bridge].sip_destination — the destination is ring_aor below.
+#   - [sip].transport must be "udp"; the registrar is UDP-only.
+#   - listen_port and [sip].local_port are two separate SIP endpoints and
+#     cannot share one UDP port. Both default to 5060, so you must move
+#     [sip].local_port (e.g. to 5062) and leave 5060 for the phones.
+#   - Inbound only by default: a phone dialing out through the mobile network
+#     is refused with 403 unless [outbound] below is also enabled.
+#   - Exactly ONE account rings. Others may register but are never called.
+#   - No NAT between phone and bridge — this targets a single-site LAN.
+
+# [sip_server]
+# enabled = true
+# listen_addr = "0.0.0.0"        # must be an IP address, not a hostname
+# listen_port = 5060             # what you point the phones at
+# realm = "gsm-sip-bridge"       # shown in the handset's credential prompt
+# ring_aor = "1001"              # must match an account username below
+# min_expires = 60               # shorter requests get 423 Interval Too Brief
+# max_expires = 3600             # longer requests are clamped to this
+# nonce_lifetime_sec = 120       # how long an auth challenge stays valid
+
+# One entry per IP phone. At least one is required when enabled.
+# [[sip_server.account]]
+# username = "1001"
+# password = "env:PHONE_1001_PASSWORD"
+
+# [[sip_server.account]]
+# username = "1002"
+# password = "env:PHONE_1002_PASSWORD"
+
+# Outbound calling (specs/025-outbound-calling): place a call out over the
+# mobile network from the SIP side — a PBX-sent call, or (with [sip_server]
+# also enabled) a phone dialing directly. Off by default. No allow-list, no
+# path preference: the destination is dialed exactly as given, on whichever
+# configured line is idle.
+# [outbound]
+# enabled = true
+
+# Serial-port discovery controls (specs/030-bad-port-isolation). Optional;
+# absent means today's behavior. Each port that hangs the scan is abandoned
+# after `probe_timeout_ms` and, after three consecutive timeouts, quarantined
+# for the process lifetime. `excluded_ports` skips a known-bad port entirely —
+# list an exact `/dev/ttyUSB*` path, or (preferred, survives replug/reboot) a
+# USB-topology fragment: `5-1.2.1.2:1.1` for one interface, `5-1.2.1.2` for a
+# whole device. The abandon-on-timeout log prints the interface path to copy.
+# [discovery]
+# excluded_ports = ["5-1.2.1.2:1.1"]
+# probe_timeout_ms = 5000

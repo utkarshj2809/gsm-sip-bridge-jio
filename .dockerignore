@@ -1,0 +1,16 @@
+target/
+target-*/
+.git/
+.github/
+.cargo/
+.env
+*.log
+lcov.info
+specs/
+docs/
+screenshots/
+.specify/
+.cursor/
+docker/grafana/
+*.md
+!README.md

@@ -1,0 +1,60 @@
+name: Build Patched gsm-sip-bridge (arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build patched rust-builder (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: rust-builder
+          platforms: linux/arm64
+          outputs: type=docker,dest=/tmp/rust-builder.tar
+
+      - name: Create patched runtime image (linux/arm64) and extract binary
+        run: |
+          docker load -i /tmp/rust-builder.tar
+          ID=$(docker create --platform linux/arm64 $(docker images -q | head -n1))
+          mkdir -p out
+          docker cp "$ID:/app/target/release/gsm-sip-bridge" out/gsm-sip-bridge
+          docker rm "$ID"
+          cat << 'EOF' > Dockerfile.jio
+          FROM ghcr.io/selvakn/gsm-sip-bridge@sha256:7f688598c1cbaccc431c15b47181d16cb4c6dc502453bd57b00cdff7136c5c8d
+          COPY out/gsm-sip-bridge /usr/local/bin/gsm-sip-bridge
+          EOF
+          docker buildx build --platform linux/arm64 -f Dockerfile.jio \
+            -t ghcr.io/${{ github.repository_owner }}/gsm-sip-bridge-jio:8.29.0-arm64 \
+            --push .
+
+      - name: Upload gsm-sip-bridge binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsm-sip-bridge-arm64-musl
+          path: out/gsm-sip-bridge

@@ -1,0 +1,169 @@
+# swanctl connection template for the "ims" ePDG tunnel
+# (specs/012-strongswan-epdg). Rendered by docker/entrypoint.sh's
+# `strongswan` branch into /etc/swanctl/conf.d/epdg.conf, substituting:
+#
+#   @CONN_NAME@  - this line's swanctl connection AND child name (`ims0`,
+#                  `ims1`, ...). MUST be unique per line: since
+#                  specs/024-shared-charon every line's connection is loaded
+#                  into ONE shared charon, so two lines both naming their
+#                  connection `ims` would collide — `--initiate --child ims`
+#                  would fire both, `--terminate --ike ims` would tear down
+#                  both, and the shared charon log's `<ims|N>` prefixes could
+#                  no longer be attributed to a line. Note this is NOT the
+#                  `remote { id = ims }` below, which is a protocol identity
+#                  the ePDG matches to select the IMS APN and stays literal.
+#   @IMSI@       - read via `gsm-sip-bridge vowifi-imsi` (or the IMSI env
+#                  override), used to build the EAP-AKA NAI identity
+#   @MCC@ @MNC@  - 3-digit-padded, from the MCC/MNC env vars — configured
+#                  in [vowifi], or auto-derived from the SIM via
+#                  `gsm-sip-bridge vowifi-plmn` when left unset (same
+#                  convention docker/entrypoint.sh already uses for the
+#                  legacy SWu dialer's -M/-N flags and EPDG_FQDN)
+#   @EPDG_IP@    - resolved ePDG address (same resolution entrypoint.sh
+#                  already does for the legacy engine)
+#   @SRC_ADDR@   - optional; entrypoint deletes the local_addrs line
+#                  entirely when unset, letting charon auto-select based on
+#                  routing to @EPDG_IP@ (mirrors the legacy engine's
+#                  optional `-s`/SRC_ADDR flag)
+#   @IF_ID@      - this line's strongswan_if_id (23 + line index,
+#                  specs/013-multi-card-vowifi). MUST be substituted, not
+#                  left at a fixed value: if_id_in/if_id_out bind this
+#                  connection's CHILD_SA to a specific pre-created XFRM
+#                  interface at the KERNEL level — a hardcoded value here
+#                  means every line's CHILD_SA binds to line 0's interface
+#                  regardless of which netns/tun_iface `updown` (below)
+#                  targets (found live-testing a genuine second line for the
+#                  first time: this was hardcoded to `23` for every line
+#                  until then, silently breaking every line after the first).
+#   @UPDOWN@     - path to this line's rendered updown wrapper (sets NETNS/
+#                  STRONGSWAN_TUN_IFACE, then execs the shared ims.updown
+#                  logic). Also MUST be per-line: charon does not propagate
+#                  its own launch environment down into the updown script it
+#                  execs, so a fixed path (pointing at the shared script with
+#                  no env override) left every line's address installing on
+#                  line 0's netns/interface too (same live finding as above).
+#   @VIPS@ @REMOTE_TS@
+#                - the inner address families this line requests and carries,
+#                  from [vowifi].tunnel_address_family or this line's
+#                  [[vowifi.line]] override (specs/092): "dual" renders
+#                  `0.0.0.0, ::` and `0.0.0.0/0, ::/0`, "ipv4" and "ipv6"
+#                  only their own family. Per line, like @IF_ID@.
+#   @DPD_DELAY@  - charon's DPD delay, from [vowifi].dpd_delay_sec as `<N>s`
+#                  (`0s` = off; specs/098). Per deployment.
+#
+# No `secrets{}` block: authentication runs live EAP-AKA against the SIM
+# inside the modem via `vowifi-usim-bridge` (pcscd/vpcd), not a static key.
+#
+# if_id_in/if_id_out bind this connection's CHILD_SA to the pre-created XFRM
+# interface inside this line's own network namespace (research.md item 3) —
+# the piece that lets rekeys/reconnects swap SAs without ever deleting the
+# namespace or interface (FR-005).
+connections {
+    @CONN_NAME@ {
+        local_addrs  = @SRC_ADDR@
+        remote_addrs = @EPDG_IP@
+
+        # Which inner address families to request comes from
+        # tunnel_address_family (default "dual": both an IPv4 and an IPv6
+        # address, matching the legacy engine). "ipv4" exists for an ePDG
+        # that assigns only IPv4 and then rejects every CHILD_SA rekey still
+        # proposing ::/0 with INVALID_SELECTORS (#107).
+        vips = @VIPS@
+
+        local {
+            auth = eap-aka
+            id = 0@IMSI@@nai.epc.mnc@MNC@.mcc@MCC@.3gppnetwork.org
+        }
+        remote {
+            # Literal "ims", not a variable — the wiki's Option 2
+            # walkthrough is explicit that the ePDG selects the IMS APN
+            # based on this remote identity string.
+            id = ims
+        }
+        children {
+            @CONN_NAME@ {
+                remote_ts = @REMOTE_TS@
+                updown = @UPDOWN@
+
+                # Same reasoning as `proposals` below, for the CHILD_SA.
+                # Carriers here are stuck on AES-CBC + HMAC-SHA1, which
+                # modern charon no longer offers by default: an ESP
+                # proposal of only aes256gcm8/aes128-sha256 gets a flat
+                # NO_PROPOSAL_CHOSEN back in the IKE_AUTH response from
+                # Vodafone India (confirmed live). This is the SWu dialer's
+                # own child list, which is known-good on these networks;
+                # Vodafone selects AES_CBC_128/HMAC_SHA1_96.
+                esp_proposals = aes256gcm8-noesn, aes128-sha256-noesn, aes256-sha384-noesn, aes256-sha512-noesn, aes256-md5-noesn, aes128-sha1-noesn, aes256-sha1-noesn
+
+                if_id_in = @IF_ID@
+                if_id_out = @IF_ID@
+            }
+        }
+        version = 2
+
+        # Pinned, deliberately small IKE proposal list — do NOT drop this
+        # and fall back to charon's defaults.
+        #
+        # charon's default proposal set is large and modern, and it makes
+        # the IKE_SA_INIT request 852 bytes. Vodafone India's ePDG answers
+        # that with a bare INVALID_SYNTAX notify — every single time, before
+        # any EAP-AKA/SIM interaction happens at all (confirmed live: the
+        # tunnel never came up, and pinning these proposals is the entire
+        # fix — the request drops to ~424 bytes and the ePDG accepts it).
+        # The failure looks alarming (a flatly malformed message) but is
+        # really just an ePDG that can't cope with the offer; nothing about
+        # the SIM, the PLMN or the credentials was ever wrong.
+        #
+        # The first two are the 3GPP-mandated baseline (TS 33.402) and are
+        # exactly what the SWu dialer offers, so they're proven on the
+        # carriers this project targets — Vodafone selects
+        # AES_CBC_128/HMAC_SHA1_96/PRF_HMAC_SHA1/MODP_1024. The third is a
+        # stronger modern option for any ePDG that prefers it; keep the list
+        # short, since the packet growing back toward ~850 bytes is what
+        # broke Vodafone in the first place.
+        #
+        # Note the KE payload carries the *first* proposal's DH group
+        # (MODP_1024). An ePDG wanting another group answers
+        # INVALID_KE_PAYLOAD and charon retries with it — normal, handled.
+        proposals = aes128-sha1-prfsha1-modp1024, aes128-sha1-prfsha1-modp2048, aes256-sha256-prfsha256-modp2048
+
+        # Unlimited retry (FR-004: no bounded give-up); paired with
+        # charon-extra.conf's retry_initiate_interval for backoff between
+        # attempts.
+        keyingtries = 0
+
+        # Dead-peer-detection cadence (FR-004's "detect a dead peer / broken
+        # path" — the reliability primitive Option 1 never had at all).
+        #
+        # The value is `[vowifi].dpd_delay_sec` (default 120s, `0s` = off;
+        # specs/098). charon sends a DPD request only after this long with
+        # nothing received from the ePDG, inbound ESP included. It was 30s:
+        # with no other inbound traffic that is a DPD exchange every 30s, and
+        # on both Vodafone and Jio the ePDG once ignored one and all five
+        # retransmits while ESP still flowed both ways — charon gave up after
+        # ~165s and tore down a working tunnel (#120 finding 2). 120s is the
+        # Android IWLAN default (`KEY_DPD_TIMER_SEC_INT`).
+        dpd_delay = @DPD_DELAY@
+
+        # MOBIKE off. charon defaults it on, and on a multi-homed host it
+        # promptly sends an INFORMATIONAL carrying ADD_4_ADDR/ADD_6_ADDR for
+        # every other local address. Vodafone India's ePDG advertises
+        # `N(MOBIKE_SUP)` in its IKE_AUTH response and then never answers
+        # that informational — so charon retransmits five times, concludes
+        # the peer is dead, and tears down a **completely healthy tunnel**.
+        #
+        # Observed live 2026-07-29 on the 404/043 line: IKE_SA established
+        # 03:21:55, INFORMATIONAL request 8 [N(ADD_4_ADDR) N(ADD_6_ADDR)
+        # N(ADD_4_ADDR) N(ADD_4_ADDR)] sent 03:22:00, five retransmits, then
+        # "giving up after 5 retransmits" at 03:24:45 and the virtual IP
+        # removed from the XFRM interface. The carrier reported the number
+        # as "switched off" from that moment; the re-initiate that follows
+        # gets no IKE_SA_INIT response either, so the line stays down.
+        #
+        # Nothing here needs MOBIKE: it exists so a *client* can survive its
+        # own address changing (a handset moving between networks). This is
+        # a bridge on a fixed host, so the feature is pure downside — it can
+        # only ever kill a working tunnel.
+        mobike = no
+    }
+}
